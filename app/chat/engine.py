@@ -1031,6 +1031,90 @@ def render_card(template: Optional[str], data: dict) -> str:
     )
 
 
+_RATIO_TAG = "需求金額超過月收入10倍"
+_NON_MONTHLY = ("日薪", "日領", "時薪", "週薪", "周薪", "週領", "一天", "每天", "每日", "一小時", "年薪", "年收")
+
+
+def _parse_twd(text) -> Optional[int]:
+    """把「300000」「30萬」「3萬5」「2.8萬」「8千」這類寫法轉成整數（元）。
+    看不懂、或出現不只一個金額（例如區間「3~4萬」）就回 None，交給 AI 判斷，不亂猜。"""
+    t = str(text or "").replace(",", "").replace("，", "").replace(" ", "").replace("\u3000", "")
+    if not t:
+        return None
+    vals = []
+    rest = t
+    for m in re.finditer(r"(\d+(?:\.\d+)?)萬(\d)?(?!\d)", t):
+        vals.append(int(round(float(m.group(1)) * 10000)) + (int(m.group(2)) * 1000 if m.group(2) else 0))
+    rest = re.sub(r"(\d+(?:\.\d+)?)萬(\d)?(?!\d)", " ", rest)
+    for m in re.finditer(r"(\d+(?:\.\d+)?)千", rest):
+        vals.append(int(round(float(m.group(1)) * 1000)))
+    rest = re.sub(r"(\d+(?:\.\d+)?)千", " ", rest)
+    for m in re.finditer(r"\d+(?:\.\d+)?", rest):
+        v = float(m.group(0))
+        if v >= 1000:
+            vals.append(int(v))
+        else:
+            return None        # 零碎的小數字（天數、期數…）→ 語意不明，不判斷
+    return vals[0] if len(vals) == 1 else None
+
+
+def _set_tag(data: dict, tag: str, on: bool) -> dict:
+    """在「標記」欄位加上或拿掉一個標籤（頓號分隔；空了就填「無」）。"""
+    tags = [x.strip() for x in re.split(r"[、,，]", str(data.get("標記") or "")) if x.strip() and x.strip() != "無"]
+    if on and tag not in tags:
+        tags.append(tag)
+    if not on and tag in tags:
+        tags.remove(tag)
+    out = dict(data)
+    out["標記"] = "、".join(tags) if tags else "無"
+    return out
+
+
+def _tag_amount_ratio(data: dict) -> dict:
+    """需求金額與月收入都是明確數字時，由程式判斷「需求金額超過月收入10倍」（AI 算數會漏）。
+    日薪／週薪等非月收入、或數字看不懂時不動，維持 AI 原本的判斷。"""
+    try:
+        salary_raw = str(_lead_field(data, ["薪資", "月收入", "收入", "月薪"]) or "")
+        if not salary_raw or any(k in salary_raw for k in _NON_MONTHLY):
+            return data
+        amount = _parse_twd(_lead_field(data, ["需求金額", "金額", "貸款金額"]))
+        income = _parse_twd(salary_raw)
+        if not amount or not income:
+            return data
+        return _set_tag(data, _RATIO_TAG, amount > income * 10)
+    except Exception as e:
+        logging.warning(f"[Submission] ratio tag failed: {e}")
+        return data
+
+
+_REPEAT_TAG = "二次詢問"
+_REPEAT_DAYS = 90
+
+
+def _tag_repeat_inquiry(bot_id: str, session_id: str, data: dict) -> dict:
+    """同一個 LINE 帳號（同 session）或同一支電話，在過去 90 天內已有完成單 → 在「標記」加上「二次詢問」。
+    必須在 _save_submission 之前呼叫（存檔會覆蓋同 session 的舊卡）。查詢失敗就原樣回傳，不影響存檔。"""
+    try:
+        from datetime import datetime, timezone, timedelta
+        from app.chat.session_store import _sb
+        since = (datetime.now(timezone.utc) - timedelta(days=_REPEAT_DAYS)).isoformat()
+        hit = bool(_sb.table("submissions").select("id")
+                   .eq("bot_id", bot_id).eq("session_id", session_id).eq("status", "complete")
+                   .gte("created_at", since).limit(1).execute().data)
+        if not hit:
+            phone = re.sub(r"\D", "", _lead_field(data, ["電話", "手機", "聯絡電話", "電話號碼", "手機號碼"]))
+            if re.fullmatch(r"09\d{8}", phone):
+                hit = bool(_sb.table("submissions").select("id")
+                           .eq("bot_id", bot_id).eq("status", "complete").neq("session_id", session_id)
+                           .gte("created_at", since).eq("data->>電話", phone).limit(1).execute().data)
+        if not hit:
+            return data
+        return _set_tag(data, _REPEAT_TAG, True)
+    except Exception as e:
+        logging.warning(f"[Submission] repeat-inquiry check failed: {e}")
+        return data
+
+
 def _save_submission(bot_id: str, session_id: str, data: dict, card_text: str,
                      display_name: Optional[str], status: str = "complete"):
     """把資料存進 submissions（後台客戶名單用），依 session_id upsert（同一通對話只留一張卡）。
@@ -1345,6 +1429,8 @@ def generate_answer(
     off_hours_message: Optional[str] = None,
     # 客戶名單資料卡排版範本（{欄位} 佔位符）
     card_template: Optional[str] = None,
+    # 測試名單：完成的單不送合作方 webhook
+    skip_lead_webhook: bool = False,
 ) -> str:
     # Claude 模式用平台金鑰、不需租戶 Gemini key；Gemini 模式才需要租戶 key。
     if CUSTOMER_BOT_PROVIDER == "claude":
@@ -1444,6 +1530,10 @@ def generate_answer(
                         logging.warning(f"[Sheet] booking upsert failed: {_e}")
                 # 存進客戶名單（後台可複製的資料卡）— 與 Google Sheet 無關，一律儲存
                 if card_data:
+                    # 「二次詢問」標籤：只有收集欄位含「標記」的 bot 才判斷，其他 bot 不受影響
+                    if collect_fields and "標記" in collect_fields:
+                        card_data = _tag_amount_ratio(card_data)
+                        card_data = _tag_repeat_inquiry(bot_id, session_id, card_data)
                     card_rendered = None
                     try:
                         card_rendered = render_card(card_template, card_data)
@@ -1451,8 +1541,11 @@ def generate_answer(
                     except Exception as _e:
                         logging.warning(f"[Submission] render/save failed: {_e}")
                     # 完成的客戶單非同步打到合作方 webhook（有設定才送、不阻塞回覆）
-                    _dispatch_lead_webhook(bot_id, session_id, card_data, saved_display_name,
-                                           card_text=card_rendered)
+                    if skip_lead_webhook:
+                        logging.info(f"[Webhook] skip (preview tester) session={session_id[:8]}")
+                    else:
+                        _dispatch_lead_webhook(bot_id, session_id, card_data, saved_display_name,
+                                               card_text=card_rendered)
                 else:
                     logging.warning(f"[Submission] DATA_SAVE 觸發但資料為空，未存客戶名單 session={session_id[:8]}")
                 # 對話摘要：非同步補寫到試算表（僅在有綁 Sheet 時）
@@ -1566,7 +1659,8 @@ def generate_answer(
                 else:
                     session["done"] = True
                     reply = "感謝您提供資料！我們已收到您的資訊，稍後會與您聯繫 😊\n\n如果還有其他問題，歡迎繼續詢問！"
-                    _dispatch_lead_webhook(bot_id, session_id, collected, _get_display_name(collected))
+                    if not skip_lead_webhook:
+                        _dispatch_lead_webhook(bot_id, session_id, collected, _get_display_name(collected))
 
                 session["history"].append({"role": "user", "content": question})
                 session["history"].append({"role": "assistant", "content": reply})

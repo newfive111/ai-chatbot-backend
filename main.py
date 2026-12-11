@@ -1397,16 +1397,169 @@ async def line_verify_and_setup(bot_id: str, authorization: Optional[str] = Head
 # LINE Webhook（升級版：防抖 + 靜音 + follow）
 # ──────────────────────────────────────
 
+_BOT_CONFIG_COLS = (
+    "name, anthropic_api_key, sheet_id, collect_fields, system_prompt, welcome_message, quick_replies, "
+    "line_channel_secret, line_channel_access_token, "
+    "calendar_id, slot_duration_minutes, business_hours, keyword_triggers, debounce_seconds, "
+    "instagram_page_token, instagram_account_id, facebook_page_id, off_hours_message, observe_mode, card_template, "
+    "liff_intake_enabled"
+)
+# bots.extra_settings（jsonb）尚未建立時，暫停查這個欄位一段時間，避免每則訊息都多打一次失敗的查詢
+_extra_col_retry_at: float = 0.0
+
+
 def _get_bot_config(bot_id: str) -> dict:
-    """從 Supabase 取得完整 bot 設定"""
-    result = supabase.table("bots").select(
-        "name, anthropic_api_key, sheet_id, collect_fields, system_prompt, welcome_message, quick_replies, "
-        "line_channel_secret, line_channel_access_token, "
-        "calendar_id, slot_duration_minutes, business_hours, keyword_triggers, debounce_seconds, "
-        "instagram_page_token, instagram_account_id, facebook_page_id, off_hours_message, observe_mode, card_template, "
-        "liff_intake_enabled"
-    ).eq("id", bot_id).execute()
+    """從 Supabase 取得完整 bot 設定（含每台 bot 的進階開關 extra_settings，欄位不存在時自動略過）"""
+    global _extra_col_retry_at
+    if time.time() >= _extra_col_retry_at:
+        try:
+            result = supabase.table("bots").select(_BOT_CONFIG_COLS + ", extra_settings").eq("id", bot_id).execute()
+            return result.data[0] if result.data else {}
+        except Exception as e:
+            if "extra_settings" in str(e):
+                _extra_col_retry_at = time.time() + 300
+            logging.warning(f"[BotConfig] extra_settings 查詢失敗，退回基本欄位：{str(e)[:120]}")
+    result = supabase.table("bots").select(_BOT_CONFIG_COLS).eq("id", bot_id).execute()
     return result.data[0] if result.data else {}
+
+
+def _bot_extra(bot: dict) -> dict:
+    """每台 bot 的進階開關（bots.extra_settings）。沒設定就是空 dict＝所有新功能關閉。"""
+    es = (bot or {}).get("extra_settings")
+    return es if isinstance(es, dict) else {}
+
+
+# 測試名單可覆蓋的設定（其餘欄位，例如金鑰、LINE channel、webhook，一律不可覆蓋）
+_PREVIEW_KEYS = {"system_prompt", "collect_fields", "card_template", "off_hours_message",
+                 "business_hours", "welcome_message", "quick_replies"}
+
+
+def _effective_bot(bot: dict, line_user_id: str) -> dict:
+    """測試名單：extra_settings.preview.line_user_ids 裡的 LINE 帳號，套用 preview.overrides 的新版設定；
+    其他客戶完全照舊。回傳的 dict 帶 _preview=True 供後續判斷（測試單不送合作方）。"""
+    pv = _bot_extra(bot).get("preview")
+    if not isinstance(pv, dict) or not line_user_id:
+        return bot
+    if line_user_id not in (pv.get("line_user_ids") or []):
+        return bot
+    eff = dict(bot)
+    for k, v in (pv.get("overrides") or {}).items():
+        if k == "extra_settings" and isinstance(v, dict):
+            merged = dict(_bot_extra(bot))
+            merged.update(v)
+            eff["extra_settings"] = merged
+        elif k in _PREVIEW_KEYS:
+            eff[k] = v
+    eff["_preview"] = True
+    return eff
+
+
+def _skip_lead_webhook(bot: dict) -> bool:
+    """測試名單的單預設不送合作方（preview.skip_webhook 明確設 false 才送）。"""
+    if not (bot or {}).get("_preview"):
+        return False
+    pv = _bot_extra(bot).get("preview") or {}
+    return pv.get("skip_webhook") is not False
+
+
+_SPAM_URL_MARKS = ("http://", "https://", "www.", ".com", "line.me/", "lin.ee/", "t.me/", "bit.ly/")
+_SPAM_AD_KEYWORDS = ["若需要以上方案", "娛樂城", "博弈"]
+
+
+def _is_spam_message(bot: dict, msg: str) -> bool:
+    """垃圾訊息判斷。extra_settings.spam_filter：
+      未設定   → 原行為（超過 30 字且含任一關鍵字）
+      "ads_only" → 只擋明顯廣告：博弈類字眼，或「含網址＋借貸廣告關鍵字」
+      "off"    → 不過濾"""
+    mode = _bot_extra(bot).get("spam_filter") or "default"
+    if mode == "off" or len(msg) <= 30:
+        return False
+    if mode == "ads_only":
+        if any(kw in msg for kw in _SPAM_AD_KEYWORDS):
+            return True
+        low = msg.lower()
+        return any(u in low for u in _SPAM_URL_MARKS) and any(kw in msg for kw in _SPAM_KEYWORDS)
+    return any(kw in msg for kw in _SPAM_KEYWORDS)
+
+
+_CLOSED_REPLY_DEFAULT = "收到您的訊息了，已轉給專員，會盡快與您聯繫"
+
+
+async def _closed_followup(bot: dict, bot_id: str, user_id: str, session_id: str,
+                           msg: str, reply_token: str) -> str:
+    """已結案（AI 收完資料）的客戶又傳訊息：自動回覆一次（預設 24 小時內只回一次）＋推播通知管理員。
+    只在 extra_settings.closed_reply.enabled 時作用；真人接手中的對話不處理。回傳實際送出的回覆文字（沒送回空字串）。"""
+    cfg = _bot_extra(bot).get("closed_reply")
+    if not isinstance(cfg, dict) or not cfg.get("enabled"):
+        return ""
+    try:
+        if _staff_in_active_chat(bot_id, user_id):
+            return ""
+        m = supabase.table("chat_mutes").select("muted_by") \
+            .eq("bot_id", bot_id).eq("line_user_id", user_id).limit(1).execute().data
+        if m and m[0].get("muted_by"):
+            return ""          # 真人接手的靜音，不是 AI 結案
+        done = supabase.table("submissions").select("id") \
+            .eq("bot_id", bot_id).eq("session_id", session_id).eq("status", "complete").limit(1).execute().data
+        if not done:
+            return ""
+    except Exception as e:
+        logging.warning(f"[Closed] check failed: {e}")
+        return ""
+
+    line_token = bot.get("line_channel_access_token")
+    # 通知管理員（客戶名稱＋訊息，附對話卡可直接接手）
+    if cfg.get("notify_admins", True):
+        try:
+            name = await fetch_line_display_name(bot_id, user_id, line_token) or "LINE 客戶"
+        except Exception:
+            name = "LINE 客戶"
+        head = _admin_text_msg(
+            f"📩 已結案客戶再傳訊息\n{bot.get('name') or ''}｜客戶「{name}」：\n「{msg[:300]}」\n可直接接手或代回 👇")
+        try:
+            flex = await _single_conv_flex(bot_id, user_id)
+        except Exception:
+            flex = None
+        for lid in _org_notify_line_ids(bot_id, roles=("owner", "admin")):
+            try:
+                await _admin_push(lid, [head] + ([flex] if flex else []))
+            except Exception as e:
+                logging.warning(f"[Closed] notify failed: {e}")
+
+    # 自動回覆：冷卻時間內回過就不再回（查 conversations，重啟後仍有效）
+    text = (cfg.get("text") or _CLOSED_REPLY_DEFAULT).strip()
+    hours = cfg.get("cooldown_hours") or 24
+    try:
+        since = (datetime.utcnow() - timedelta(hours=hours)).isoformat()
+        recent = supabase.table("conversations").select("id") \
+            .eq("bot_id", bot_id).eq("session_id", session_id).eq("answer", text) \
+            .gte("created_at", since).limit(1).execute().data
+        if recent:
+            return ""
+    except Exception as e:
+        logging.warning(f"[Closed] cooldown check failed: {e}")
+        return ""
+    status = 0
+    if reply_token:
+        status = await reply_line_message(reply_token, text, access_token=line_token)   # 免費、不吃推播額度
+    if status != 200:
+        status = await push_line_message(user_id, text, access_token=line_token)
+    return text if status == 200 else ""
+
+
+def _completed_session_ids(bot_id: str, session_ids: list) -> set:
+    """回傳這些 session 中「客戶名單已有完成單」的 session_id 集合（後台完成標示用）。"""
+    done: set = set()
+    ids = [s for s in session_ids if s and s != "unknown"]
+    for i in range(0, len(ids), 150):
+        try:
+            rows = supabase.table("submissions").select("session_id") \
+                .eq("bot_id", bot_id).eq("status", "complete") \
+                .in_("session_id", ids[i:i + 150]).execute().data or []
+            done.update(r["session_id"] for r in rows)
+        except Exception as e:
+            logging.warning(f"[Sessions] completed lookup failed: {e}")
+    return done
 
 
 def _intake_flex_or_none(bot: dict, bot_id: str, session_id: str):
@@ -1485,6 +1638,7 @@ async def liff_intake_submit(body: LiffIntakeBody):
         raise HTTPException(404, "Bot 不存在")
     if not bot.get("liff_intake_enabled"):
         raise HTTPException(403, "此功能未開啟")
+    bot = _effective_bot(bot, sid[len(prefix):])   # 測試名單套新版設定
 
     if not await _verify_liff_id_token(body.idToken or ""):
         raise HTTPException(401, "身分驗證失敗，請重新開啟表單")
@@ -1536,6 +1690,7 @@ async def liff_intake_submit(body: LiffIntakeBody):
             keyword_triggers=bot.get("keyword_triggers") or None,
             off_hours_message=bot.get("off_hours_message") or None,
             card_template=bot.get("card_template") or None,
+            skip_lead_webhook=_skip_lead_webhook(bot),
         )
         if answer and line_token:
             await push_line_message(user_id, answer, access_token=line_token)
@@ -1565,7 +1720,7 @@ async def _process_line_buffer(bot_id: str, user_id: str, buf_key: str, debounce
         return
 
     try:
-        bot = _get_bot_config(bot_id)
+        bot = _effective_bot(_get_bot_config(bot_id), user_id)   # 測試名單套新版設定
         bot_name  = bot.get("name", "AI 助理")
         api_key   = bot.get("anthropic_api_key")
         sheet_id  = bot.get("sheet_id")
@@ -1584,11 +1739,19 @@ async def _process_line_buffer(bot_id: str, user_id: str, buf_key: str, debounce
         observe_mode = bool(bot.get("observe_mode"))
         muted = _mute_key(bot_id, user_id) in _muted_line_users
         if observe_mode or muted:
+            # 已結案客戶再傳訊息：自動回覆一次＋通知管理員（每台 bot 開關，預設關閉）
+            _auto_text = ""
+            if muted and not observe_mode:
+                try:
+                    _auto_text = await _closed_followup(
+                        bot, bot_id, user_id, session_id, combined_msg, buf.get("reply_token", ""))
+                except Exception as _e:
+                    logging.warning(f"[Closed] followup failed: {_e}")
             try:
                 supabase.table("conversations").insert({
                     "bot_id": bot_id,
                     "question": combined_msg,
-                    "answer": "",
+                    "answer": _auto_text,
                     "session_id": session_id,
                 }).execute()
             except Exception as _e:
@@ -1616,6 +1779,7 @@ async def _process_line_buffer(bot_id: str, user_id: str, buf_key: str, debounce
                 extra_sheet_fields=extra_sheet,
                 off_hours_message=off_hours_message,
                 card_template=card_template,
+                skip_lead_webhook=_skip_lead_webhook(bot),
             )
         except Exception as e:
             if "NO_API_KEY" in str(e):
@@ -1693,9 +1857,11 @@ async def line_webhook(bot_id: str, request: Request):
     data = json.loads(body)
     events = data.get("events", [])
 
+    _base_bot = bot
     for event in events:
         user_id = event.get("source", {}).get("userId", "unknown")
         buf_key = f"{bot_id}:{user_id}"
+        bot = _effective_bot(_base_bot, user_id)   # 測試名單套新版設定，其他人照舊
 
         # ── Follow 事件（加好友）→ 發歡迎語 ──
         if event["type"] == "follow":
@@ -1765,7 +1931,7 @@ async def line_webhook(bot_id: str, request: Request):
         # 記錄並轉達給員工（讓真人代回時仍能即時看到客戶新訊息）。
 
         # ── 垃圾訊息過濾 ──
-        if any(kw in user_msg for kw in _SPAM_KEYWORDS) and len(user_msg) > 30:
+        if _is_spam_message(bot, user_msg):
             add_mute(bot_id, user_id)
             logging.info(f"[LINE] Spam-muted {user_id}: {user_msg[:30]}...")
             continue
@@ -2809,9 +2975,11 @@ async def ai_analysis(
 
     # ── 計算完成率（答覆中含 DATA_SAVE 視為完成資料收集）──
     total_sessions  = len(sessions)
+    # 完成與否以客戶名單（submissions）為準；回覆文字裡的 DATA_SAVE 標記早已被清掉，不能拿來判斷
+    _done_sids = _completed_session_ids(bot_id, list(sessions.keys()))
     completed_sessions = sum(
-        1 for msgs in sessions.values()
-        if any("DATA_SAVE" in str(m.get("answer", "")) for m in msgs)
+        1 for sid, msgs in sessions.items()
+        if sid in _done_sids or any("DATA_SAVE" in str(m.get("answer", "")) for m in msgs)
     )
     completion_rate = round(completed_sessions / total_sessions * 100) if total_sessions else 0
 
@@ -2827,7 +2995,7 @@ async def ai_analysis(
     session_blocks = []
     session_labels = []  # 給 AI 在報告中引用用
     for idx, (sid, msgs) in enumerate(list(sessions.items())[-40:], 1):
-        is_done = any("DATA_SAVE" in str(m.get("answer", "")) for m in msgs)
+        is_done = sid in _done_sids or any("DATA_SAVE" in str(m.get("answer", "")) for m in msgs)
         status  = "✅ 完成資料收集" if is_done else "❌ 未完成"
         channel = _channel_of(sid)
         short_id = sid[-8:] if len(sid) > 8 else sid
@@ -3236,6 +3404,7 @@ async def list_conversation_sessions(
     for sid in sessions:
         sessions[sid].sort(key=lambda m: m.get("created_at") or "")
 
+    _done_sids = _completed_session_ids(bot_id, list(sessions.keys()))
     out = []
     for sid, msgs in sessions.items():
         if sid.startswith("line_"):
@@ -3250,7 +3419,7 @@ async def list_conversation_sessions(
             channel = "設定助手"
         else:
             channel = "其他"
-        is_done = any("DATA_SAVE" in str(m.get("answer", "")) for m in msgs)
+        is_done = sid in _done_sids or any("DATA_SAVE" in str(m.get("answer", "")) for m in msgs)
         line_uid = _line_user_id_from_session(bot_id, sid)
         muted = bool(line_uid) and _mute_key(bot_id, line_uid) in _muted_line_users
         display_name = _line_profile_cache.get(_mute_key(bot_id, line_uid), "") if line_uid else ""
